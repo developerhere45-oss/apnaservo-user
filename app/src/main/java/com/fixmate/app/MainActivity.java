@@ -66,7 +66,6 @@ import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextWatcher;
 import android.util.Log;
-import android.util.LruCache;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.view.Gravity;
@@ -372,11 +371,6 @@ public class MainActivity extends Activity {
     private final Map<String, Integer> bookingLocationVersionCache = new HashMap<>();
     private final Map<String, Double> bookingLatitudeCache = new HashMap<>();
     private final Map<String, Double> bookingLongitudeCache = new HashMap<>();
-    private final LruCache<Integer, Bitmap> compactIconCache = new LruCache<Integer, Bitmap>(3 * 1024 * 1024) {
-        @Override protected int sizeOf(Integer key, Bitmap value) {
-            return value == null ? 0 : value.getByteCount();
-        }
-    };
     private final ExecutorService geocoderExecutor = Executors.newSingleThreadExecutor();
     // Large source artwork must never be decoded while the first screen is being drawn.
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
@@ -641,13 +635,24 @@ public class MainActivity extends Activity {
         crashlytics.setCustomKey("app_version", BuildConfig.VERSION_NAME);
         crashlytics.setCustomKey("app_version_code", BuildConfig.VERSION_CODE);
         crashlytics.setCustomKey("android_sdk", Build.VERSION.SDK_INT);
-        recordPreviousProcessExit(crashlytics);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         applyLightSystemBarIcons();
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         setContentView(splashScreen());
         // Give Android one frame to draw the lightweight splash before any UI construction.
-        carouselHandler.postDelayed(this::startAfterSplash, 80L);
+        SecurePrefs launchPreferences = securePrefs();
+        bookingPersistenceExecutor.execute(() -> {
+            try {
+                recordPreviousProcessExit(crashlytics);
+                for (String key : new String[]{KEY_CUSTOMER_PHONE, KEY_BOOKING_OWNER_PHONE,
+                        KEY_CUSTOMER_NAME, KEY_BACKEND_BOOKING_ID, KEY_DETECTED_HOME_ADDRESS,
+                        KEY_DETECTED_HOME_CITY, KEY_DETECTED_HOME_LAT, KEY_DETECTED_HOME_LNG}) {
+                    launchPreferences.warmRead(key);
+                }
+            } finally {
+                carouselHandler.post(this::startAfterSplash);
+            }
+        });
     }
 
     private void applyAdaptiveOrientationPolicy() {
@@ -697,7 +702,6 @@ public class MainActivity extends Activity {
         markLegacyBookingMigrationDone();
         firebaseAuth = FirebaseAuth.getInstance();
         backendClient = new BackendClient(this);
-        backendClient.warmUp();
         appControlRepository = new AppControlRepository(this, backendClient);
         appControl = appControlRepository.cached();
         ServiceAreaPolicy.configure(appControl.serviceAreas);
@@ -1642,7 +1646,6 @@ public class MainActivity extends Activity {
         geocoderExecutor.shutdownNow();
         artworkExecutor.shutdownNow();
         bookingPersistenceExecutor.shutdown();
-        compactIconCache.evictAll();
         // Nothing posted by this Activity may touch its views after teardown.
         carouselHandler.removeCallbacksAndMessages(null);
         clearHomeAvailabilityLocationRequest();
@@ -1705,7 +1708,6 @@ public class MainActivity extends Activity {
     public void onLowMemory() {
         super.onLowMemory();
         memoryPressureMode = true;
-        compactIconCache.evictAll();
         Glide.get(this).clearMemory();
     }
 
@@ -1714,7 +1716,6 @@ public class MainActivity extends Activity {
         super.onTrimMemory(level);
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             memoryPressureMode = true;
-            compactIconCache.evictAll();
             Glide.get(this).clearMemory();
         }
     }
@@ -14344,12 +14345,7 @@ public class MainActivity extends Activity {
         badge.setBackground(stroke(Color.WHITE, Color.rgb(244, 224, 226), dp(11)));
 
         ImageView image = new ImageView(this);
-        Bitmap compactBitmap = compactIconBitmap(iconRes);
-        if (compactBitmap != null) {
-            image.setImageBitmap(compactBitmap);
-        } else {
-            image.setImageResource(iconRes);
-        }
+        loadCompactIcon(image, iconRes);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
         image.setScaleX(imageScale);
         image.setScaleY(imageScale);
@@ -14358,30 +14354,9 @@ public class MainActivity extends Activity {
         return badge;
     }
 
-    private Bitmap compactIconBitmap(int resId) {
-        Bitmap cached = compactIconCache.get(resId);
-        if (cached != null && !cached.isRecycled()) {
-            return cached;
-        }
-        BitmapFactory.Options bounds = new BitmapFactory.Options();
-        bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeResource(getResources(), resId, bounds);
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            return null;
-        }
-        int sample = 1;
-        int targetPixels = isLowRamDevice() ? 128 : 256;
-        while (Math.max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= targetPixels) {
-            sample *= 2;
-        }
-        BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = sample;
-        options.inPreferredConfig = Bitmap.Config.RGB_565;
-        Bitmap bitmap = BitmapFactory.decodeResource(getResources(), resId, options);
-        if (bitmap != null) {
-            compactIconCache.put(resId, bitmap);
-        }
-        return bitmap;
+    private void loadCompactIcon(ImageView target, int resource) {
+        int size = isConstrainedDevice() ? 128 : 256;
+        Glide.with(this).load(resource).override(size, size).fitCenter().dontAnimate().into(target);
     }
 
     private LinearLayout bookingPanel(int padding) {
@@ -23540,9 +23515,7 @@ public class MainActivity extends Activity {
 
     private ImageView jaapiHeaderImage(float rotation) {
         ImageView jaapi = new ImageView(this);
-        Bitmap compactBitmap = compactIconBitmap(R.drawable.ic_assam_jaapi);
-        if (compactBitmap != null) jaapi.setImageBitmap(compactBitmap);
-        else jaapi.setImageResource(R.drawable.ic_assam_jaapi);
+        loadCompactIcon(jaapi, R.drawable.ic_assam_jaapi);
         jaapi.setAlpha(0.98f);
         jaapi.setRotation(rotation);
         jaapi.setAdjustViewBounds(true);
@@ -23554,9 +23527,7 @@ public class MainActivity extends Activity {
 
     private void addJaapiDecoration(FrameLayout banner, int gravity) {
         ImageView jaapi = new ImageView(this);
-        Bitmap compactBitmap = compactIconBitmap(R.drawable.ic_assam_jaapi);
-        if (compactBitmap != null) jaapi.setImageBitmap(compactBitmap);
-        else jaapi.setImageResource(R.drawable.ic_assam_jaapi);
+        loadCompactIcon(jaapi, R.drawable.ic_assam_jaapi);
         jaapi.setAlpha(0.92f);
         jaapi.setRotation((gravity & Gravity.LEFT) == Gravity.LEFT ? -12f : 12f);
         jaapi.setAdjustViewBounds(true);
@@ -24461,12 +24432,7 @@ public class MainActivity extends Activity {
         int logo = quickAppliance ? R.drawable.quick_service_appliance : serviceLogoResource(service);
         if (logo != 0) {
             ImageView image = new ImageView(this);
-            Bitmap compactBitmap = compactIconBitmap(logo);
-            if (compactBitmap != null) {
-                image.setImageBitmap(compactBitmap);
-            } else {
-                image.setImageResource(logo);
-            }
+            loadCompactIcon(image, logo);
             image.setAdjustViewBounds(false);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
             image.setPadding(quickAppliance ? 0 : dp(2), quickAppliance ? 0 : dp(2), quickAppliance ? 0 : dp(2), quickAppliance ? 0 : dp(2));
@@ -27159,12 +27125,7 @@ public class MainActivity extends Activity {
         int logo = serviceLogoResource(service);
         if (logo != 0) {
             ImageView icon = new ImageView(this);
-            Bitmap compactBitmap = compactIconBitmap(logo);
-            if (compactBitmap != null) {
-                icon.setImageBitmap(compactBitmap);
-            } else {
-                icon.setImageResource(logo);
-            }
+            loadCompactIcon(icon, logo);
             boolean imageLogo = hasEmbeddedServiceTitle(service);
             if (!imageLogo) {
                 icon.setColorFilter(iconColor(service));
@@ -27381,9 +27342,7 @@ public class MainActivity extends Activity {
 
     private View brandImageWordmark(int widthDp, int heightDp) {
         ImageView logo = new ImageView(this);
-        Bitmap compactBitmap = compactIconBitmap(R.drawable.apna_servo_wordmark);
-        if (compactBitmap != null) logo.setImageBitmap(compactBitmap);
-        else logo.setImageResource(R.drawable.apna_servo_wordmark);
+        loadCompactIcon(logo, R.drawable.apna_servo_wordmark);
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         logo.setPadding(0, 0, 0, 0);

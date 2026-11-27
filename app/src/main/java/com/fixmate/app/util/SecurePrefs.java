@@ -32,12 +32,20 @@ public final class SecurePrefs {
     }
 
     public String getString(String key, String fallback) {
+        return read(key, fallback, true);
+    }
+
+    public void warmRead(String key) {
+        read(key, null, false);
+    }
+
+    private String read(String key, String fallback, boolean repair) {
         String stored = preferences.getString(key, null);
         if (stored == null) {
             return fallback;
         }
         if (!stored.startsWith(ENCRYPTED_PREFIX)) {
-            putString(key, stored);
+            if (repair) putString(key, stored);
             return stored;
         }
         try {
@@ -45,7 +53,7 @@ public final class SecurePrefs {
             if (cached != null) return cached;
             byte[] packed = Base64.decode(stored.substring(ENCRYPTED_PREFIX.length()), Base64.NO_WRAP);
             if (packed.length <= IV_BYTES) {
-                remove(key);
+                if (repair) remove(key);
                 return fallback;
             }
             byte[] iv = new byte[IV_BYTES];
@@ -58,7 +66,7 @@ public final class SecurePrefs {
             decoded.put(stored, value);
             return value;
         } catch (Exception ignored) {
-            remove(key);
+            if (repair) remove(key);
             return fallback;
         }
     }
