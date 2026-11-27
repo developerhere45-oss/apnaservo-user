@@ -101,23 +101,6 @@ final class BackendClient {
         this.devUid = "local-user-" + deviceId;
     }
 
-    void warmUp() {
-        Request request = new Request.Builder()
-                .url(getSocketUrl() + "/health")
-                .get()
-                .build();
-        http.newCall(request).enqueue(new Callback() {
-            @Override
-            public void onFailure(Call call, IOException error) {
-                // Booking requests retain their own idempotent retry handling.
-            }
-
-            @Override
-            public void onResponse(Call call, Response response) {
-                response.close();
-            }
-        });
-    }
 
     void fetchCurrentWeather(double latitude, double longitude, JsonCallback callback) {
         String path = String.format(java.util.Locale.US,
