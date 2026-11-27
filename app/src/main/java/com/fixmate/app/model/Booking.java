@@ -76,6 +76,11 @@ public final class Booking {
         return new ArrayList<>(items);
     }
 
+    public Booking snapshotCopy() {
+        return new Booking(id, createdAt, customerDetails, copyItems(items), status,
+                completedTasks, additionalWork, partnerNotes, workSubmittedBy, workSubmittedAt);
+    }
+
     public int getSubtotal() {
         return subtotal;
     }

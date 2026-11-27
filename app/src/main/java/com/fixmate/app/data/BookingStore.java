@@ -20,6 +20,8 @@ public final class BookingStore {
     private static final String KEY_BOOKINGS_BACKUP = "bookings_backup";
 
     private final SecurePrefs preferences;
+    private String cachedPayload;
+    private List<Booking> cachedBookings;
 
     public BookingStore(Context context) {
         preferences = new SecurePrefs(context, PREFS_NAME);
@@ -61,7 +63,9 @@ public final class BookingStore {
         persist(bookings);
     }
 
-    public void clear() {
+    public synchronized void clear() {
+        cachedPayload = null;
+        cachedBookings = null;
         preferences.remove(KEY_BOOKINGS);
         preferences.remove(KEY_BOOKINGS_BACKUP);
     }
@@ -100,11 +104,12 @@ public final class BookingStore {
         return new ArrayList<>();
     }
 
-    private List<Booking> parse(String raw) {
+    private synchronized List<Booking> parse(String raw) {
         List<Booking> bookings = new ArrayList<>();
         if (raw == null || raw.length() > MAX_STORED_CHARS) {
             return null;
         }
+        if (raw.equals(cachedPayload)) return copies(cachedBookings);
         try {
             JSONArray array = new JSONArray(raw);
             for (int index = 0; index < Math.min(array.length(), MAX_BOOKINGS); index++) {
@@ -117,7 +122,15 @@ public final class BookingStore {
         } catch (JSONException ignored) {
             return null;
         }
+        cachedPayload = raw;
+        cachedBookings = copies(bookings);
         return bookings;
+    }
+
+    private List<Booking> copies(List<Booking> source) {
+        List<Booking> result = new ArrayList<>(source.size());
+        for (Booking booking : source) result.add(booking.snapshotCopy());
+        return result;
     }
 
     private void persist(List<Booking> bookings) {
