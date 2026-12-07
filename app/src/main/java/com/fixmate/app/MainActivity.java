@@ -218,7 +218,6 @@ public class MainActivity extends Activity {
     private static final String KEY_NOTIFICATION_PERMISSION_EXPLAINED = "notification_permission_explained";
     private static final String KEY_NOTIFICATION_PERMISSION_SKIPPED = "notification_permission_skipped";
     private static final String KEY_AI_ASSISTANCE_CALL_OPT_IN = "ai_assistance_call_opt_in";
-    private static final String KEY_AI_ASSISTANCE_CALL_PROMPTED = "ai_assistance_call_prompted";
     private static final String KEY_AI_ASSISTANCE_CALL_REQUESTED_AT = "ai_assistance_call_requested_at";
     private static final String CHANNEL_BOOKING_REQUESTS = "user_booking_updates_v2";
     private static final String PRIVACY_POLICY_URL = "https://www.apnaservo.com/privacy-policy";
@@ -777,7 +776,6 @@ public class MainActivity extends Activity {
             recoverCustomerIdentityFromFirebase();
             showHome();
             resumeAssistanceEngagement();
-            carouselHandler.postDelayed(this::showAssistanceCallConsentIfNeeded, 700L);
             carouselHandler.postDelayed(this::startLoggedInBackgroundSync, 420);
             carouselHandler.postDelayed(this::applyPendingAdminDeepLink, 1200);
         } else {
@@ -1615,6 +1613,7 @@ public class MainActivity extends Activity {
             carouselHandler.removeCallbacks(assistanceCallRunnable);
         }
         if (appUpdateDialog != null) appUpdateDialog.dismiss();
+        if (notificationPermissionDialog != null) notificationPermissionDialog.dismiss();
         if (appControlRepository != null) appControlRepository.dispose();
         stopBannerCarousel();
         stopHomeTrustRibbon();
@@ -4502,7 +4501,6 @@ public class MainActivity extends Activity {
         SafeToast.makeText(this, "Welcome to ApnaServo", Toast.LENGTH_SHORT).show();
         showHome();
         resumeAssistanceEngagement();
-        carouselHandler.postDelayed(this::showAssistanceCallConsentIfNeeded, 700L);
         carouselHandler.postDelayed(this::startLoggedInBackgroundSync, 420);
         if (pendingBooking != null && pendingBookingService != null) {
             bookingSubmissionInFlight = true;
@@ -4515,37 +4513,51 @@ public class MainActivity extends Activity {
     /** Records a deliberate service-detail view, not a card merely rendered on screen. */
     private void recordServiceExploration(Service service) {
         if (service == null || TextUtils.isEmpty(service.getId())) return;
+        if (!hasAssistanceCallConsent()) return;
         exploredServiceIds.add(service.getId().trim().toLowerCase(Locale.US));
-        scheduleAssistanceCallIfEligible();
+        resumeAssistanceEngagement();
     }
 
     private boolean hasAssistanceCallConsent() {
-        return getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean(KEY_AI_ASSISTANCE_CALL_OPT_IN, false);
+        return isValidCustomerMobile(customerPhone()) && getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(assistanceCallConsentKey(), false);
     }
 
-    private void showAssistanceCallConsentIfNeeded() {
-        if (isFinishing() || isDestroyed() || !loggedIn || !isValidCustomerMobile(customerPhone())) return;
-        android.content.SharedPreferences preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (preferences.getBoolean(KEY_AI_ASSISTANCE_CALL_PROMPTED, false)) {
-            scheduleAssistanceCallIfEligible();
-            return;
-        }
-        preferences.edit().putBoolean(KEY_AI_ASSISTANCE_CALL_PROMPTED, true).apply();
-        new AlertDialog.Builder(this)
-                .setTitle("Need help choosing a service?")
-                .setMessage("If you spend time exploring ApnaServo, may our AI assistant call this verified number to help you choose? You can decline; this is not needed to use the app.")
-                .setPositiveButton("Allow help calls", (dialog, ignored) -> {
-                    preferences.edit().putBoolean(KEY_AI_ASSISTANCE_CALL_OPT_IN, true).apply();
-                    scheduleAssistanceCallIfEligible();
-                })
-                .setNegativeButton("No thanks", (dialog, ignored) ->
-                        preferences.edit().putBoolean(KEY_AI_ASSISTANCE_CALL_OPT_IN, false).apply())
-                .show();
+    private String assistanceCallConsentKey() {
+        return KEY_AI_ASSISTANCE_CALL_OPT_IN + "_" + normalizeCustomerPhoneInput(customerPhone());
+    }
+
+    private void addAssistanceCallSetting() {
+        if (!loggedIn || !isValidCustomerMobile(customerPhone())) return;
+        LinearLayout card = vertical();
+        card.setPadding(dp(16), dp(12), dp(16), dp(14));
+        card.setBackground(round(Color.WHITE, dp(18)));
+        android.widget.Switch toggle = new android.widget.Switch(this);
+        toggle.setText("AI help calls");
+        toggle.setTextColor(BLACK);
+        toggle.setTextSize(16);
+        toggle.setMinHeight(dp(48));
+        toggle.setChecked(hasAssistanceCallConsent());
+        String key = assistanceCallConsentKey();
+        toggle.setOnCheckedChangeListener((button, enabled) -> {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(key, enabled).apply();
+            resetAssistanceExploration();
+        });
+        card.addView(toggle, margin(-1, -2, 0, 0, 0, 0));
+        card.addView(text("Allow ApnaServo’s AI assistant to call your verified number if you browse services without booking.", 13, MUTED, false));
+        screenContent.addView(card, margin(-1, -2, 20, 0, 20, 14));
+    }
+
+    private void resetAssistanceExploration() {
+        exploredServiceIds.clear();
+        assistanceForegroundMillis = 0L;
+        assistanceForegroundStartedAt = 0L;
+        if (assistanceCallRunnable != null) carouselHandler.removeCallbacks(assistanceCallRunnable);
     }
 
     private void resumeAssistanceEngagement() {
-        if (!loggedIn || assistanceForegroundStartedAt != 0L) return;
+        if (!loggedIn || !activityForeground || exploredServiceIds.isEmpty()
+                || assistanceForegroundStartedAt != 0L) return;
         assistanceForegroundStartedAt = SystemClock.elapsedRealtime();
         scheduleAssistanceCallIfEligible();
     }
@@ -4566,7 +4578,8 @@ public class MainActivity extends Activity {
     }
 
     private void scheduleAssistanceCallIfEligible() {
-        if (backendClient == null || !loggedIn || !activityForeground || !hasAssistanceCallConsent()
+        if (backendClient == null || !loggedIn || !activityForeground || exploredServiceIds.isEmpty()
+                || !hasAssistanceCallConsent()
                 || !isValidCustomerMobile(customerPhone()) || assistanceCallRequestInFlight) return;
         long lastRequest = getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getLong(KEY_AI_ASSISTANCE_CALL_REQUESTED_AT, 0L);
@@ -4582,7 +4595,7 @@ public class MainActivity extends Activity {
             scheduleAssistanceCallIfEligible();
             return;
         }
-        if (assistanceCallRequestInFlight || !hasAssistanceCallConsent()
+        if (!loggedIn || exploredServiceIds.isEmpty() || assistanceCallRequestInFlight || !hasAssistanceCallConsent()
                 || !isValidCustomerMobile(customerPhone())) return;
         assistanceCallRequestInFlight = true;
         JSONObject payload = new JSONObject();
@@ -6171,7 +6184,7 @@ public class MainActivity extends Activity {
         titleRow.addView(text(bookings.size() + " active", 12, ORANGE, true));
         screenContent.addView(titleRow, margin(-1, -2, 0, 2, 0, 10));
         for (int index = 0; index < bookings.size(); index++) {
-            screenContent.addView(bookingHistoryCard(bookings.get(index), index == 0), margin(-1, 106, 20, 0, 20, 10));
+            screenContent.addView(bookingHistoryCard(bookings.get(index), index == 0), margin(-1, -2, 20, 0, 20, 10));
         }
 
         TextView cancel = text("Cancel Booking", 15, Color.RED, true);
@@ -11289,6 +11302,12 @@ public class MainActivity extends Activity {
         return card;
     }
 
+    private View bookingHistoryLogo(Service service, int sizeDp) {
+        View logo = serviceLogoView(service, sizeDp, true);
+        logo.setElevation(0f);
+        return logo;
+    }
+
     private View myBookingsReferenceCard(Booking booking) {
         LinearLayout card = vertical();
         card.setPadding(dp(15), dp(15), dp(15), dp(13));
@@ -11318,24 +11337,18 @@ public class MainActivity extends Activity {
         Service service = primaryService(booking);
         LinearLayout top = horizontal();
         top.setGravity(Gravity.TOP);
-        View logo = serviceLogoView(service, 56, true);
+        View logo = bookingHistoryLogo(service, 56);
         top.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
 
         LinearLayout identity = vertical();
         identity.setGravity(Gravity.CENTER_VERTICAL);
         TextView serviceName = text(service.getName(), 15, Color.rgb(24, 33, 50), true);
-        serviceName.setMaxLines(2);
-        serviceName.setEllipsize(TextUtils.TruncateAt.END);
         identity.addView(serviceName);
         TextView bookingCode = text(booking.getId(), 10, Color.rgb(134, 150, 175), false);
-        bookingCode.setSingleLine(true);
-        bookingCode.setEllipsize(TextUtils.TruncateAt.END);
         identity.addView(bookingCode, margin(-1, -2, 0, 3, 0, 0));
         TextView scope = text(requestExpired ? "No partner accepted within 10 minutes"
                         : expired ? "Not completed within 24 hours" : bookingTierLabel(booking), 11,
                 cancelled ? Color.rgb(234, 71, 93) : Color.rgb(83, 101, 128), false);
-        scope.setMaxLines(2);
-        scope.setEllipsize(TextUtils.TruncateAt.END);
         identity.addView(scope, margin(-1, -2, 0, 4, 0, 0));
         LinearLayout.LayoutParams identityParams = new LinearLayout.LayoutParams(0, -2, 1);
         identityParams.setMargins(dp(13), 0, dp(8), 0);
@@ -11351,7 +11364,9 @@ public class MainActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         status.setSingleLine(true);
         status.setBackground(stroke(statusSoft, statusBorder, dp(15)));
-        top.addView(status, new LinearLayout.LayoutParams(dp(98), dp(30)));
+        status.setSingleLine(false);
+        status.setPadding(dp(10), dp(5), dp(10), dp(5));
+        identity.addView(status, margin(-2, -2, 0, 6, 0, 0));
         card.addView(top);
 
         View divider = new View(this);
@@ -11372,10 +11387,8 @@ public class MainActivity extends Activity {
                 : trackDateLabel(booking) + ", " + trackTimeLabel(booking);
         TextView schedule = text(scheduleText, 11,
                 cancelled ? Color.rgb(100, 116, 139) : Color.rgb(58, 72, 94), true);
-        schedule.setSingleLine(true);
-        schedule.setEllipsize(TextUtils.TruncateAt.END);
         schedule.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams scheduleParams = new LinearLayout.LayoutParams(0, dp(32), 1);
+        LinearLayout.LayoutParams scheduleParams = new LinearLayout.LayoutParams(0, -2, 1);
         scheduleParams.setMargins(dp(7), 0, dp(8), 0);
         meta.addView(schedule, scheduleParams);
 
@@ -11398,7 +11411,6 @@ public class MainActivity extends Activity {
         TextView details = text((expired || cancelled) ? "Rebook  \u203a" : "View details  \u203a",
                 11, BOOKING_THEME, true);
         details.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
-        details.setSingleLine(true);
         details.setOnClickListener(view -> {
             if (expired || cancelled) retryExpiredBooking(booking); else showBookingHistoryDetails(booking);
         });
@@ -11431,15 +11443,12 @@ public class MainActivity extends Activity {
         Service service = primaryService(booking);
         LinearLayout top = horizontal();
         top.setGravity(Gravity.TOP);
-        top.addView(serviceLogoView(service, 56, true), new LinearLayout.LayoutParams(dp(56), dp(56)));
+        top.addView(bookingHistoryLogo(service, 56), new LinearLayout.LayoutParams(dp(56), dp(56)));
 
         LinearLayout identity = vertical();
         TextView title = text(service.getName(), 15, Color.rgb(24, 33, 50), true);
-        title.setMaxLines(2);
         identity.addView(title);
         TextView code = text(booking.getId(), 10, Color.rgb(134, 150, 175), false);
-        code.setSingleLine(true);
-        code.setEllipsize(TextUtils.TruncateAt.END);
         identity.addView(code, margin(-1, -2, 0, 3, 0, 0));
         LinearLayout.LayoutParams identityParams = new LinearLayout.LayoutParams(0, -2, 1);
         identityParams.setMargins(dp(13), 0, dp(8), 0);
@@ -11449,7 +11458,9 @@ public class MainActivity extends Activity {
         state.setGravity(Gravity.CENTER);
         state.setSingleLine(true);
         state.setBackground(stroke(Color.rgb(255, 250, 235), Color.rgb(251, 205, 94), dp(16)));
-        top.addView(state, new LinearLayout.LayoutParams(dp(100), dp(34)));
+        state.setSingleLine(false);
+        state.setPadding(dp(10), dp(5), dp(10), dp(5));
+        identity.addView(state, margin(-2, -2, 0, 6, 0, 0));
         card.addView(top);
 
         LinearLayout live = horizontal();
@@ -11489,8 +11500,6 @@ public class MainActivity extends Activity {
                 Color.rgb(100, 116, 139)), new LinearLayout.LayoutParams(dp(18), dp(18)));
         TextView slot = text("Slot: " + trackDateLabel(booking) + ", " + trackTimeLabel(booking),
                 11, Color.rgb(100, 116, 139), false);
-        slot.setSingleLine(true);
-        slot.setEllipsize(TextUtils.TruncateAt.END);
         slot.setGravity(Gravity.CENTER_VERTICAL);
         footer.addView(slot, margin(0, -2, 6, 0, 0, 0, 1));
         TextView track = text("Track Live  ›", 11, BOOKING_THEME, true);
@@ -11524,17 +11533,13 @@ public class MainActivity extends Activity {
         Service service = primaryService(booking);
         LinearLayout top = horizontal();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(serviceLogoView(service, 52, true), new LinearLayout.LayoutParams(dp(52), dp(52)));
+        top.addView(bookingHistoryLogo(service, 52), new LinearLayout.LayoutParams(dp(52), dp(52)));
 
         LinearLayout copy = vertical();
         copy.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text(service.getName(), 15, BLACK, true);
-        title.setSingleLine(true);
-        title.setEllipsize(TextUtils.TruncateAt.END);
         copy.addView(title);
         TextView code = text(booking.getId(), 10, MUTED, false);
-        code.setSingleLine(true);
-        code.setEllipsize(TextUtils.TruncateAt.END);
         copy.addView(code, margin(-1, -2, 0, 3, 0, 0));
         LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, -2, 1);
         copyParams.setMargins(dp(12), 0, dp(8), 0);
@@ -11545,7 +11550,9 @@ public class MainActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         status.setSingleLine(true);
         status.setBackground(round(statusSoft, dp(13)));
-        top.addView(status, new LinearLayout.LayoutParams(dp(82), dp(28)));
+        status.setSingleLine(false);
+        status.setPadding(dp(10), dp(5), dp(10), dp(5));
+        copy.addView(status, margin(-2, -2, 0, 6, 0, 0));
         card.addView(top);
 
         View divider = new View(this);
@@ -11705,7 +11712,7 @@ public class MainActivity extends Activity {
         top.addView(back, new LinearLayout.LayoutParams(dp(46), dp(46)));
         TextView heading = text("Booking Details", 19, BLACK, true);
         heading.setGravity(Gravity.CENTER);
-        top.addView(heading, new LinearLayout.LayoutParams(0, dp(46), 1));
+        top.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
         TextView secure = text("✓  Secure", 10, Color.rgb(20, 139, 82), true);
         secure.setGravity(Gravity.CENTER);
         secure.setBackground(stroke(Color.rgb(239, 250, 244), Color.rgb(185, 225, 202), dp(14)));
@@ -11715,10 +11722,10 @@ public class MainActivity extends Activity {
         LinearLayout card = vertical();
         card.setPadding(dp(18), dp(18), dp(18), dp(18));
         card.setBackground(stroke(Color.WHITE, Color.rgb(244, 226, 231), dp(18)));
-        card.setElevation(dp(3));
+        card.setElevation(0f);
         LinearLayout identity = horizontal();
         identity.setGravity(Gravity.CENTER_VERTICAL);
-        identity.addView(serviceLogoView(selectedService, 64, true), new LinearLayout.LayoutParams(dp(64), dp(64)));
+        identity.addView(bookingHistoryLogo(selectedService, 64), new LinearLayout.LayoutParams(dp(64), dp(64)));
         LinearLayout copy = vertical();
         copy.setPadding(dp(14), 0, 0, 0);
         copy.addView(text(selectedService.getName(), 18, BLACK, true));
@@ -11728,7 +11735,9 @@ public class MainActivity extends Activity {
         TextView status = text(readableHistoryDetailStatus(statusValue), 11, historyDetailStatusColor(statusValue), true);
         status.setGravity(Gravity.CENTER);
         status.setBackground(round(historyDetailStatusSoftColor(statusValue), dp(15)));
-        identity.addView(status, new LinearLayout.LayoutParams(dp(94), dp(32)));
+        status.setSingleLine(false);
+        status.setPadding(dp(10), dp(5), dp(10), dp(5));
+        copy.addView(status, margin(-2, -2, 0, 6, 0, 0));
         card.addView(identity);
         card.addView(insetDivider(0), margin(-1, 1, 0, 16, 0, 14));
         card.addView(historyDetailRow(BookingFindingArtworkView.CALENDAR, "Date & Time", booking.getCustomerDetails().getSlot()));
@@ -11758,7 +11767,7 @@ public class MainActivity extends Activity {
         if (!isBookingClosed(booking)) {
             TextView track = text("Track Booking  →", 15, Color.WHITE, true);
             track.setGravity(Gravity.CENTER);
-            track.setBackground(bookGlowButtonDrawable());
+            track.setBackground(round(ORANGE, dp(14)));
             track.setOnClickListener(view -> showTrackBooking(booking));
             addPressAnimation(track);
             screenContent.addView(track, margin(-1, 54, 18, 0, 18, 12));
@@ -11766,7 +11775,7 @@ public class MainActivity extends Activity {
         if ("expired".equals(normalizeRemoteStatus(statusValue))) {
             TextView retry = text("Retry Booking  →", 15, Color.WHITE, true);
             retry.setGravity(Gravity.CENTER);
-            retry.setBackground(bookGlowButtonDrawable());
+            retry.setBackground(round(ORANGE, dp(14)));
             retry.setOnClickListener(view -> retryExpiredBooking(booking));
             addPressAnimation(retry);
             screenContent.addView(retry, margin(-1, 54, 18, 0, 18, 12));
@@ -11883,7 +11892,6 @@ public class MainActivity extends Activity {
         copy.setPadding(dp(12), 0, 0, 0);
         copy.addView(text(label, 11, MUTED, false));
         TextView body = text(TextUtils.isEmpty(value) ? "Not available" : value, 13, BLACK, true);
-        body.setMaxLines(5);
         copy.addView(body);
         row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
         return row;
@@ -15028,6 +15036,7 @@ public class MainActivity extends Activity {
         screenContent.addView(profileHeroCard(), margin(-1, -2, 20, 8, 20, 14));
         screenContent.addView(profileSectionDivider(), margin(-1, 1, 20, 0, 20, 12));
         screenContent.addView(profileAccountPanel(), margin(-1, -2, 20, 0, 20, 10));
+        addAssistanceCallSetting();
         if (latestBooking != null) {
             selectedService = primaryService(latestBooking);
             showLatestBookingFooter(false);
@@ -19722,6 +19731,7 @@ public class MainActivity extends Activity {
             return;
         }
         JSONObject payload = backendBookingPayload(service, booking);
+        resetAssistanceExploration();
         backendClient.createBooking(payload, new BackendClient.JsonCallback() {
             @Override
             public void onSuccess(JSONObject object) {
@@ -19982,6 +19992,7 @@ public class MainActivity extends Activity {
     }
 
     private void logoutCustomer() {
+        resetAssistanceExploration();
         final boolean[] completed = {false};
         Runnable finish = () -> {
             if (completed[0]) return;
@@ -20292,7 +20303,10 @@ public class MainActivity extends Activity {
         putSecureString(KEY_BACKEND_BOOKING_ID, latestBackendBookingId);
     }
 
+    private AlertDialog notificationPermissionDialog;
+
     private void requestNotificationPermission() {
+        if (!activityForeground || isFinishing() || isDestroyed() || notificationPermissionDialog != null) return;
         ensureBookingNotificationChannel();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -20303,23 +20317,34 @@ public class MainActivity extends Activity {
                 showNotificationPermissionRationale();
                 return;
             }
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION_REQUEST);
         }
     }
 
     private void showNotificationPermissionRationale() {
         AlertDialog dialog = new AlertDialog.Builder(this).create();
 
+        notificationPermissionDialog = dialog;
+        dialog.setOnDismissListener(ignored -> notificationPermissionDialog = null);
+        dialog.setOnCancelListener(ignored -> getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean(KEY_NOTIFICATION_PERMISSION_SKIPPED, true).apply());
+
         LinearLayout sheet = vertical();
         sheet.setPadding(dp(22), dp(22), dp(22), dp(18));
         sheet.setBackground(bookingOuterDrawable());
 
-        TextView title = text("Enable booking alerts?", 21, BLACK, true);
-        title.setGravity(Gravity.CENTER);
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_nav_bookings);
+        icon.setColorFilter(ORANGE);
+        icon.setPadding(dp(10), dp(10), dp(10), dp(10));
+        icon.setBackground(round(Color.rgb(255, 240, 239), dp(14)));
+        sheet.addView(icon, margin(44, 44, 0, 0, 0, 12));
+
+        TextView title = text("Stay updated on your bookings", 21, BLACK, true);
+        title.setGravity(Gravity.START);
         sheet.addView(title);
 
-        TextView message = text("ApnaServo sends booking confirmations, partner assignment, chat and payment-status alerts. You can turn notifications off anytime from Android settings.", 13, MUTED, false);
-        message.setGravity(Gravity.CENTER);
+        TextView message = text("Get booking confirmations, partner updates and messages about your service. Manage alerts anytime in Android Settings.", 13, MUTED, false);
+        message.setGravity(Gravity.START);
         message.setLineSpacing(dp(2), 1f);
         sheet.addView(message, margin(-1, -2, 0, 8, 0, 18));
 
@@ -20335,9 +20360,9 @@ public class MainActivity extends Activity {
             dialog.dismiss();
         });
         addPressAnimation(later);
-        actions.addView(later, margin(0, 46, 0, 0, 6, 0, 1));
+        actions.addView(later, margin(0, 48, 0, 0, 6, 0, 1));
 
-        TextView allow = text("Allow alerts", 14, Color.WHITE, true);
+        TextView allow = text("Enable alerts", 14, Color.WHITE, true);
         allow.setGravity(Gravity.CENTER);
         allow.setBackground(round(ORANGE, dp(14)));
         allow.setOnClickListener(view -> {
@@ -20351,7 +20376,7 @@ public class MainActivity extends Activity {
             }
         });
         addPressAnimation(allow);
-        actions.addView(allow, margin(0, 46, 6, 0, 0, 0, 1));
+        actions.addView(allow, margin(0, 48, 6, 0, 0, 0, 1));
         sheet.addView(actions);
 
         dialog.setView(sheet);
@@ -23918,11 +23943,22 @@ public class MainActivity extends Activity {
     }
 
     private void renderServiceSearchResults(String query, LinearLayout results, TextView helper, AlertDialog dialog) {
-        results.removeAllViews();
         String clean = normalizeSearch(query);
         List<Service> matches = TextUtils.isEmpty(clean) ? searchPanelPopularServices() : searchServices(query);
         helper.setText("Popular Services");
         int limit = Math.min(TextUtils.isEmpty(clean) ? 7 : 5, matches.size());
+        // Keep existing image requests and rows when typing narrows to the same services.
+        if (limit > 0 && results.getChildCount() == limit + 1) {
+            boolean sameServices = true;
+            for (int i = 0; i < limit; i++) {
+                if (!matches.get(i).getId().equals(results.getChildAt(i).getTag())) {
+                    sameServices = false;
+                    break;
+                }
+            }
+            if (sameServices) return;
+        }
+        results.removeAllViews();
         for (int index = 0; index < limit; index++) {
             results.addView(serviceSearchResultRow(matches.get(index), dialog), margin(-1, 58, 0, 0, 0, 8));
         }
@@ -23943,6 +23979,7 @@ public class MainActivity extends Activity {
 
     private View serviceSearchResultRow(Service service, AlertDialog dialog) {
         LinearLayout row = horizontal();
+        row.setTag(service.getId());
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(2), dp(6), dp(2), dp(6));
         row.addView(serviceLogoView(service, 48, true), new LinearLayout.LayoutParams(dp(48), dp(48)));
